@@ -5,6 +5,7 @@ import { asyncHandler } from '../middleware/errorHandler';
 import { AuthRequest } from '../middleware/auth';
 import { PaymentStatus, OrderType } from '../models/Payment';
 import { isDevelopment } from '../config/env';
+import ValidationService, { PrescriptionAction, ValidationErrorCode } from '../services/validationService';
 
 export const createPayment = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
   if (!req.userId || !req.user) {
@@ -54,8 +55,32 @@ export const createPayment = asyncHandler(async (req: AuthRequest, res: Response
       return;
     }
     
-    if (order.status !== 'reviewed') {
-      errorResponse(res, '处方状态不允许支付', { statusCode: 400 });
+    const actionValidation = ValidationService.validatePrescriptionAction(
+      order.status,
+      'pay'
+    );
+    
+    if (!actionValidation.success) {
+      const payableStatuses = ['pending_payment'];
+      let errorMessage = actionValidation.error?.message || '处方状态不允许支付';
+      
+      if (order.status === 'reviewed') {
+        errorMessage = '处方已审核通过，但需要先设置为等待支付状态才能支付。请先调用 /prescriptions/:id/set-pending-payment 接口，或联系药师确认处方状态。';
+      } else if (order.status === 'pending_review') {
+        errorMessage = '处方正在药师审核中，请等待审核通过后再支付。';
+      } else if (order.status === 'draft') {
+        errorMessage = '处方为草稿状态，需要医生提交审核，药师审核通过后才能支付。';
+      }
+      
+      errorResponse(res, errorMessage, { 
+        statusCode: 400,
+        errorCode: actionValidation.error?.code,
+        details: {
+          currentStatus: order.status,
+          requiredStatuses: payableStatuses,
+          availableActions: getPrescriptionAvailableActions(order.status)
+        }
+      });
       return;
     }
     
@@ -274,3 +299,32 @@ export const getPaymentMethods = asyncHandler(async (_req: AuthRequest, res: Res
   
   successResponse(res, { methods });
 });
+
+function getPrescriptionAvailableActions(status: string): { action: string; description: string }[] {
+  const actions: { action: string; description: string }[] = [];
+  
+  switch (status) {
+    case 'draft':
+      actions.push({ action: 'submit_for_review', description: '提交审核（医生）' });
+      actions.push({ action: 'cancel', description: '取消处方（医生）' });
+      break;
+    case 'pending_review':
+      actions.push({ action: 'review_approve', description: '审核通过（药师）' });
+      actions.push({ action: 'review_reject', description: '审核不通过（药师）' });
+      break;
+    case 'reviewed':
+      actions.push({ action: 'set_pending_payment', description: '设置为等待支付（患者/药师）' });
+      actions.push({ action: 'cancel', description: '取消处方（患者）' });
+      break;
+    case 'pending_payment':
+      actions.push({ action: 'pay', description: '支付处方（患者）' });
+      actions.push({ action: 'cancel', description: '取消处方（患者）' });
+      break;
+    case 'paid':
+      actions.push({ action: 'dispense', description: '发药（药师）' });
+      actions.push({ action: 'refund', description: '申请退款（患者）' });
+      break;
+  }
+  
+  return actions;
+}
