@@ -8,8 +8,9 @@ import {
   dispensePrescription,
   cancelPrescription,
   getMedicineRecommendations,
+  setPendingPayment,
 } from '../controllers/prescriptionController';
-import { authenticate, requireDoctor, requirePharmacist, requirePatientOrDoctor } from '../middleware/auth';
+import { authenticate, requireDoctor, requirePharmacist, requirePatientOrDoctor, requirePatientOrPharmacist } from '../middleware/auth';
 
 const router = Router();
 
@@ -26,6 +27,7 @@ router.route('/:id')
 
 router.post('/:id/submit', requireDoctor, submitForReview);
 router.post('/:id/review', requirePharmacist, reviewPrescription);
+router.post('/:id/set-pending-payment', requirePatientOrPharmacist, setPendingPayment);
 router.post('/:id/dispense', requirePharmacist, dispensePrescription);
 router.post('/:id/cancel', requirePatientOrDoctor, cancelPrescription);
 

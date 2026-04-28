@@ -6,6 +6,7 @@ import { AuthRequest } from '../middleware/auth';
 import { PrescriptionStatus, IPrescriptionItem } from '../models/Prescription';
 import { isDevelopment, env } from '../config/env';
 import axios from 'axios';
+import ValidationService, { PrescriptionAction, ValidationErrorCode } from '../services/validationService';
 
 export const createPrescription = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
   if (!req.userId || !req.user) {
@@ -32,6 +33,19 @@ export const createPrescription = asyncHandler(async (req: AuthRequest, res: Res
     return;
   }
   
+  const createActionValidation = ValidationService.validateConsultationAction(
+    consultation.status,
+    'create_prescription'
+  );
+  
+  if (!createActionValidation.success) {
+    errorResponse(res, createActionValidation.error?.message || '当前状态无法开具处方', {
+      statusCode: 400,
+      errorCode: createActionValidation.error?.code
+    });
+    return;
+  }
+  
   const doctor = await Doctor.findOne({ userId: req.userId });
   
   if (!doctor || doctor.id !== consultation.doctorId.toString()) {
@@ -43,11 +57,6 @@ export const createPrescription = asyncHandler(async (req: AuthRequest, res: Res
   
   if (existingPrescription) {
     errorResponse(res, '该问诊已存在处方', { statusCode: 400 });
-    return;
-  }
-  
-  if (!['in_consultation', 'doctor_reviewing', 'completed'].includes(consultation.status)) {
-    errorResponse(res, '当前状态无法开具处方', { statusCode: 400 });
     return;
   }
   
@@ -102,7 +111,7 @@ export const createPrescription = asyncHandler(async (req: AuthRequest, res: Res
     consultationId,
     patientId: patient.id,
     doctorId: doctor.id,
-    status: 'pending_review' as PrescriptionStatus,
+    status: 'draft' as PrescriptionStatus,
     items: validatedItems,
     diagnosis,
     notes,
@@ -113,10 +122,14 @@ export const createPrescription = asyncHandler(async (req: AuthRequest, res: Res
   await consultation.save();
   
   if (isDevelopment) {
-    console.log(`处方已开具: ${prescription.id}, 问诊: ${consultationId}`);
+    console.log(`处方已创建: ${prescription.id}, 问诊: ${consultationId}, 状态: draft`);
   }
   
-  createdResponse(res, { prescription }, '处方创建成功，等待审核');
+  createdResponse(res, {
+    prescription,
+    nextAction: 'submit_for_review',
+    nextActionDescription: '提交处方供药师审核'
+  }, '处方创建成功（草稿状态），请提交审核');
 });
 
 export const getPrescriptions = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
@@ -210,8 +223,42 @@ export const getPrescriptionById = asyncHandler(async (req: AuthRequest, res: Re
     return;
   }
   
-  successResponse(res, { prescription });
+  const nextActions = getNextAvailableActions(prescription.status, req.user.role);
+  
+  successResponse(res, {
+    prescription,
+    availableActions: nextActions,
+  });
 });
+
+function getNextAvailableActions(status: PrescriptionStatus, role: string): { action: PrescriptionAction; description: string }[] {
+  const actions: { action: PrescriptionAction; description: string }[] = [];
+  
+  if (role === 'doctor') {
+    if (status === 'draft') {
+      actions.push({ action: 'submit_for_review', description: '提交审核' });
+      actions.push({ action: 'cancel', description: '取消处方' });
+    }
+  }
+  
+  if (role === 'pharmacist') {
+    if (status === 'pending_review') {
+      actions.push({ action: 'review_approve', description: '审核通过' });
+      actions.push({ action: 'review_reject', description: '审核不通过' });
+    }
+    if (status === 'paid') {
+      actions.push({ action: 'dispense', description: '发药' });
+    }
+  }
+  
+  if (role === 'patient') {
+    if (status === 'pending_payment') {
+      actions.push({ action: 'pay', description: '支付处方' });
+    }
+  }
+  
+  return actions;
+}
 
 export const submitForReview = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
   if (!req.userId || !req.user) {
@@ -240,14 +287,53 @@ export const submitForReview = asyncHandler(async (req: AuthRequest, res: Respon
     return;
   }
   
-  if (prescription.status !== 'draft') {
-    errorResponse(res, '只有草稿状态的处方可以提交审核', { statusCode: 400 });
+  const actionValidation = ValidationService.validatePrescriptionAction(
+    prescription.status,
+    'submit_for_review'
+  );
+  
+  if (!actionValidation.success) {
+    errorResponse(res, actionValidation.error?.message || '当前状态无法提交审核', {
+      statusCode: 400,
+      errorCode: actionValidation.error?.code
+    });
     return;
   }
   
-  const updatedPrescription = await Prescription.updateStatus(id, 'pending_review');
+  const consultation = await Consultation.findById(prescription.consultationId);
+  if (consultation) {
+    const statusValidation = ValidationService.validatePrescriptionToConsultationStatus(
+      'pending_review',
+      consultation.status
+    );
+    
+    if (!statusValidation.success) {
+      errorResponse(res, statusValidation.error?.message || '问诊状态不允许提交处方审核', {
+        statusCode: 400,
+        errorCode: statusValidation.error?.code
+      });
+      return;
+    }
+  }
   
-  successResponse(res, { prescription: updatedPrescription }, { message: '处方已提交审核' });
+  const updatedPrescription = await Prescription.findByIdAndUpdate(
+    id,
+    { 
+      status: 'pending_review' as PrescriptionStatus,
+      updatedAt: new Date()
+    },
+    { new: true }
+  );
+  
+  if (isDevelopment) {
+    console.log(`处方 ${id} 已提交审核，状态: pending_review`);
+  }
+  
+  successResponse(res, { 
+    prescription: updatedPrescription,
+    nextAction: '等待药师审核',
+    availableActions: getNextAvailableActions('pending_review', 'pharmacist')
+  }, { message: '处方已提交审核，等待药师审核' });
 });
 
 export const reviewPrescription = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
@@ -276,8 +362,18 @@ export const reviewPrescription = asyncHandler(async (req: AuthRequest, res: Res
     return;
   }
   
-  if (prescription.status !== 'pending_review') {
-    errorResponse(res, '只有待审核状态的处方可以审核', { statusCode: 400 });
+  const actionType: PrescriptionAction = approved ? 'review_approve' : 'review_reject';
+  
+  const actionValidation = ValidationService.validatePrescriptionAction(
+    prescription.status,
+    actionType
+  );
+  
+  if (!actionValidation.success) {
+    errorResponse(res, actionValidation.error?.message || '当前状态无法审核', {
+      statusCode: 400,
+      errorCode: actionValidation.error?.code
+    });
     return;
   }
   
@@ -289,27 +385,126 @@ export const reviewPrescription = asyncHandler(async (req: AuthRequest, res: Res
   }
   
   if (approved) {
-    prescription.status = 'reviewed';
+    const stockValidation = await validateMedicineStock(prescription.items as unknown as IPrescriptionItem[]);
+    
+    if (!stockValidation.success) {
+      errorResponse(res, stockValidation.error?.message || '药品库存不足', {
+        statusCode: 400,
+        errorCode: stockValidation.error?.code
+      });
+      return;
+    }
+    
+    prescription.status = 'reviewed' as PrescriptionStatus;
     prescription.pharmacistId = pharmacist.id;
     prescription.reviewNotes = notes;
     prescription.reviewedAt = new Date();
     await prescription.save();
     
-    for (const item of prescription.items) {
-      await Medicine.findByIdAndUpdate(
-        item.medicineId,
-        { $inc: { stock: -item.quantity } }
-      );
+    await prescription.populate('pharmacist');
+    
+    if (isDevelopment) {
+      console.log(`处方 ${id} 审核通过，状态: reviewed（等待支付）`);
     }
     
-    successResponse(res, { prescription }, { message: '处方审核通过' });
+    successResponse(res, {
+      prescription,
+      nextAction: 'pending_payment',
+      nextActionDescription: '处方已审核通过，等待患者支付',
+      availableActions: getNextAvailableActions('reviewed', 'patient')
+    }, { message: '处方审核通过，等待患者支付' });
   } else {
     prescription.status = 'draft';
     prescription.reviewNotes = notes;
     await prescription.save();
     
-    successResponse(res, { prescription }, { message: '处方审核不通过，已退回医生' });
+    if (isDevelopment) {
+      console.log(`处方 ${id} 审核不通过，退回草稿状态`);
+    }
+    
+    successResponse(res, {
+      prescription,
+      nextAction: '修改处方后重新提交',
+      availableActions: getNextAvailableActions('draft', 'doctor')
+    }, { message: '处方审核不通过，已退回医生' });
   }
+});
+
+async function validateMedicineStock(items: IPrescriptionItem[]): Promise<{ success: boolean; error?: { message: string; code?: string } }> {
+  for (const item of items) {
+    const medicine = await Medicine.findById(item.medicineId);
+    
+    if (!medicine) {
+      return {
+        success: false,
+        error: { message: `药品 ${item.medicineName} 不存在`, code: ValidationErrorCode.INVALID_STATE }
+      };
+    }
+    
+    if (medicine.stock < item.quantity) {
+      return {
+        success: false,
+        error: { message: `药品 ${item.medicineName} 库存不足 (库存: ${medicine.stock}, 需要: ${item.quantity})`, code: ValidationErrorCode.INVALID_STATE }
+      };
+    }
+  }
+  
+  return { success: true };
+}
+
+export const setPendingPayment = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
+  if (!req.userId || !req.user) {
+    errorResponse(res, '未登录', { statusCode: 401 });
+    return;
+  }
+  
+  const { id } = req.params;
+  
+  const prescription = await Prescription.findById(id);
+  
+  if (!prescription) {
+    errorResponse(res, '处方不存在', { statusCode: 404 });
+    return;
+  }
+  
+  if (req.user.role === 'patient') {
+    const patient = await Patient.findOne({ userId: req.userId });
+    if (!patient || patient.id !== prescription.patientId.toString()) {
+      errorResponse(res, '无权操作该处方', { statusCode: 403 });
+      return;
+    }
+  } else if (req.user.role === 'pharmacist') {
+  } else if (req.user.role !== 'admin') {
+    errorResponse(res, '权限不足', { statusCode: 403 });
+    return;
+  }
+  
+  if (prescription.status !== 'reviewed') {
+    errorResponse(res, '只有已审核通过的处方才能设置为等待支付', {
+      statusCode: 400,
+      errorCode: ValidationErrorCode.INVALID_PRESCRIPTION_STATUS
+    });
+    return;
+  }
+  
+  const updatedPrescription = await Prescription.findByIdAndUpdate(
+    id,
+    {
+      status: 'pending_payment' as PrescriptionStatus,
+      updatedAt: new Date()
+    },
+    { new: true }
+  );
+  
+  if (isDevelopment) {
+    console.log(`处方 ${id} 状态已更新为 pending_payment（等待支付）`);
+  }
+  
+  successResponse(res, {
+    prescription: updatedPrescription,
+    nextAction: 'pay',
+    nextActionDescription: '支付处方费用'
+  }, { message: '处方已设置为等待支付状态' });
 });
 
 export const dispensePrescription = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
@@ -332,8 +527,16 @@ export const dispensePrescription = asyncHandler(async (req: AuthRequest, res: R
     return;
   }
   
-  if (prescription.status !== 'paid') {
-    errorResponse(res, '只有已支付的处方可以发药', { statusCode: 400 });
+  const actionValidation = ValidationService.validatePrescriptionAction(
+    prescription.status,
+    'dispense'
+  );
+  
+  if (!actionValidation.success) {
+    errorResponse(res, actionValidation.error?.message || '当前状态无法发药', {
+      statusCode: 400,
+      errorCode: actionValidation.error?.code
+    });
     return;
   }
   
@@ -341,7 +544,21 @@ export const dispensePrescription = asyncHandler(async (req: AuthRequest, res: R
   prescription.dispensedAt = new Date();
   await prescription.save();
   
-  successResponse(res, { prescription }, { message: '处方已发药' });
+  for (const item of prescription.items) {
+    await Medicine.findByIdAndUpdate(
+      item.medicineId,
+      { $inc: { stock: -item.quantity } }
+    );
+  }
+  
+  if (isDevelopment) {
+    console.log(`处方 ${id} 已发药，状态: dispensed`);
+  }
+  
+  successResponse(res, {
+    prescription,
+    nextAction: '处方已完成',
+  }, { message: '处方已发药' });
 });
 
 export const cancelPrescription = asyncHandler(async (req: AuthRequest, res: Response): Promise<void> => {
@@ -360,30 +577,37 @@ export const cancelPrescription = asyncHandler(async (req: AuthRequest, res: Res
     return;
   }
   
+  const actionValidation = ValidationService.validatePrescriptionAction(
+    prescription.status,
+    'cancel'
+  );
+  
+  if (!actionValidation.success) {
+    errorResponse(res, actionValidation.error?.message || '当前状态无法取消处方', {
+      statusCode: 400,
+      errorCode: actionValidation.error?.code
+    });
+    return;
+  }
+  
+  let isAllowed = false;
+  
   if (req.user.role === 'doctor') {
     const doctor = await Doctor.findOne({ userId: req.userId });
-    if (!doctor || doctor.id !== prescription.doctorId.toString()) {
-      errorResponse(res, '无权操作该处方', { statusCode: 403 });
-      return;
-    }
-    
-    if (!['draft', 'pending_review'].includes(prescription.status)) {
-      errorResponse(res, '当前状态无法取消处方', { statusCode: 400 });
-      return;
+    if (doctor && doctor.id === prescription.doctorId.toString()) {
+      isAllowed = ['draft', 'pending_review'].includes(prescription.status);
     }
   } else if (req.user.role === 'patient') {
     const patient = await Patient.findOne({ userId: req.userId });
-    if (!patient || patient.id !== prescription.patientId.toString()) {
-      errorResponse(res, '无权操作该处方', { statusCode: 403 });
-      return;
+    if (patient && patient.id === prescription.patientId.toString()) {
+      isAllowed = ['reviewed', 'pending_payment'].includes(prescription.status);
     }
-    
-    if (!['reviewed', 'pending_payment'].includes(prescription.status)) {
-      errorResponse(res, '当前状态无法取消处方', { statusCode: 400 });
-      return;
-    }
-  } else if (req.user.role !== 'admin') {
-    errorResponse(res, '权限不足', { statusCode: 403 });
+  } else if (req.user.role === 'admin') {
+    isAllowed = true;
+  }
+  
+  if (!isAllowed) {
+    errorResponse(res, '无权操作该处方', { statusCode: 403 });
     return;
   }
   
@@ -391,6 +615,10 @@ export const cancelPrescription = asyncHandler(async (req: AuthRequest, res: Res
   prescription.cancellationReason = reason;
   prescription.cancelledAt = new Date();
   await prescription.save();
+  
+  if (isDevelopment) {
+    console.log(`处方 ${id} 已取消，状态: cancelled`);
+  }
   
   successResponse(res, { prescription }, { message: '处方已取消' });
 });

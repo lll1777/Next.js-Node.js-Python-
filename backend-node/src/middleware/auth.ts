@@ -177,3 +177,5 @@ export const requirePharmacist = requireRoles('pharmacist');
 export const requireAdmin = requireRoles('admin');
 export const requireDoctorOrPharmacist = requireRoles('doctor', 'pharmacist');
 export const requirePatientOrDoctor = requireRoles('patient', 'doctor');
+export const requirePatientOrPharmacist = requireRoles('patient', 'pharmacist');
+export const requirePatientOrDoctorOrPharmacist = requireRoles('patient', 'doctor', 'pharmacist');
